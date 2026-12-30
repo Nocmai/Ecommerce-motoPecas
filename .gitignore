@@ -16,5 +16,7 @@ docs/
 *.tar
 *.tar.gz
 *.tgz
+*.md
+!README.md
 Thumbs.db
 .DS_Store
