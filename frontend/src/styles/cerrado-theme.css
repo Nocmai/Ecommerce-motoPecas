@@ -1,0 +1,66 @@
+/* Cerrado MotoPeças — High-Contrast Automotive Daylight Design System */
+:root {
+  --cm-asphalt-graphite: #111827;
+  --cm-cerrado-amber: #d97706;
+  --cm-primary: #111827;
+  --cm-on-primary: #ffffff;
+  --cm-primary-container: #dce2f7;
+  --cm-on-primary-container: #141b2b;
+  --cm-secondary: #d97706;
+  --cm-on-secondary: #111827;
+  --cm-secondary-container: #ffede3;
+  --cm-on-secondary-container: #4d2600;
+  --cm-success: #15803d;
+  --cm-on-success: #ffffff;
+  --cm-success-container: #c5ffca;
+  --cm-on-success-container: #00210a;
+  --cm-warning: #b45309;
+  --cm-on-warning: #ffffff;
+  --cm-warning-container: #ffede5;
+  --cm-on-warning-container: #331200;
+  --cm-error: #b91c1c;
+  --cm-on-error: #ffffff;
+  --cm-error-container: #ffedea;
+  --cm-on-error-container: #410002;
+  --cm-surface: #ffffff;
+  --cm-surface-dim: #f3f0f1;
+  --cm-surface-container-low: #f8f9fa;
+  --cm-surface-container: #f1f0f7;
+  --cm-surface-container-high: #e5e2e3;
+  --cm-on-surface: #111827;
+  --cm-on-surface-variant: #45464c;
+  --cm-outline: #5d5e64;
+  --cm-outline-variant: #c6c6cd;
+}
+
+body {
+  margin: 0;
+  background-color: var(--cm-surface-container-low);
+  color: var(--cm-on-surface);
+  font-family: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+}
+
+.material-symbols-outlined {
+  display: inline-block;
+  width: 1em;
+  height: 1em;
+  line-height: 1 !important;
+  box-sizing: content-box;
+  overflow: hidden;
+  white-space: nowrap;
+  direction: ltr;
+  vertical-align: middle;
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    transition-duration: 0.01ms !important;
+    animation-duration: 0.01ms !important;
+  }
+}

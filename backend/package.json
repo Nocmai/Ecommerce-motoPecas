@@ -1,0 +1,29 @@
+{
+  "name": "cerrado-motopecas-backend",
+  "private": true,
+  "scripts": {
+    "dev": "vite-node --watch app/main.ts",
+    "start": "vite-node app/main.ts",
+    "db:migrate": "vite-node app/db/runMigrate.ts",
+    "db:seed": "vite-node app/db/runSeed.ts",
+    "auth:bootstrap-admin": "vite-node app/modules/auth/bootstrapAdmin.ts",
+    "auth:bootstrap-attendant": "vite-node app/modules/auth/bootstrapAttendant.ts",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "typecheck": "tsc --noEmit",
+    "test:integration": "vitest run tests/checkout/us05b_reserve_stock.integration.spec.ts tests/orders/orders_lifecycle.integration.spec.ts tests/checkout/order_customer_journey.integration.spec.ts"
+  },
+  "dependencies": {
+    "express": "^4.21.0",
+    "pg": "^8.13.0",
+    "zod": "^3.23.8"
+  },
+  "devDependencies": {
+    "@types/express": "^4.17.21",
+    "@types/node": "^22.0.0",
+    "@types/pg": "^8.11.10",
+    "typescript": "^5.6.0",
+    "vite-node": "^2.1.9",
+    "vitest": "^2.1.0"
+  }
+}

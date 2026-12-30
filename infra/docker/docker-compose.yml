@@ -1,0 +1,51 @@
+services:
+  postgres:
+    profiles:
+      - docker-db
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: cerrado_motopecas
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Defina POSTGRES_PASSWORD no ambiente Docker}
+    volumes:
+      - cerrado_postgres:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d cerrado_motopecas"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  backend:
+    build:
+      context: ../../backend
+      dockerfile: Dockerfile
+    environment:
+      DATABASE_URL: ${DOCKER_DATABASE_URL:?Defina DOCKER_DATABASE_URL em infra/docker/.env com host.docker.internal}
+      NODE_ENV: production
+      PORT: 3001
+      PIX_WEBHOOK_SECRET: ${PIX_WEBHOOK_SECRET:?Defina PIX_WEBHOOK_SECRET para iniciar o backend em produção}
+      MP_ACCESS_TOKEN: ${MP_ACCESS_TOKEN:-}
+      MP_WEBHOOK_SECRET: ${MP_WEBHOOK_SECRET:-}
+      MELHOR_ENVIO_ACCESS_TOKEN: ${MELHOR_ENVIO_ACCESS_TOKEN:-}
+      MELHOR_ENVIO_ORIGIN_POSTAL_CODE: ${MELHOR_ENVIO_ORIGIN_POSTAL_CODE:-}
+      MELHOR_ENVIO_SERVICES: ${MELHOR_ENVIO_SERVICES:-}
+    ports:
+      - "127.0.0.1:3001:3001"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: unless-stopped
+
+  frontend:
+    build:
+      context: ../../frontend
+      dockerfile: Dockerfile
+      args:
+        VITE_MP_PUBLIC_KEY: ${VITE_MP_PUBLIC_KEY:-}
+    depends_on:
+      - backend
+    ports:
+      - "8080:80"
+
+volumes:
+  cerrado_postgres:
