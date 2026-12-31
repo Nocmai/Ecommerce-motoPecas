@@ -32,6 +32,7 @@ export const CounterPickupPanel: React.FC<CounterPickupPanelProps> = ({
   const [targetState, setTargetState] = useState<'EmSeparacao' | 'Entregue'>('Entregue');
   const [settlementChannel, setSettlementChannel] = useState<'pix' | 'cash' | 'card'>('pix');
   const [amountPaidBrl, setAmountPaidBrl] = useState('');
+  const [transactionReference, setTransactionReference] = useState('');
   const [uiState, setUiState] = useState<UiState>(order ? 'idle' : 'empty');
   const [errorCode, setErrorCode] = useState<string | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
@@ -41,6 +42,7 @@ export const CounterPickupPanel: React.FC<CounterPickupPanelProps> = ({
   useEffect(() => {
     setPaymentSettled(false);
     setAmountPaidBrl('');
+    setTransactionReference('');
     setTargetState('Entregue');
     setErrorCode(null);
     setErrorMessage(null);
@@ -97,6 +99,8 @@ export const CounterPickupPanel: React.FC<CounterPickupPanelProps> = ({
                 ? 'CASH'
                 : 'CARD',
           amount_paid: amountPaid,
+          transaction_reference:
+            settlementChannel === 'cash' ? undefined : transactionReference.trim() || undefined,
           target_state: targetState,
         },
         requestId
@@ -231,24 +235,41 @@ export const CounterPickupPanel: React.FC<CounterPickupPanelProps> = ({
               { id: 'cash' as const, label: 'Dinheiro' },
               { id: 'card' as const, label: 'Cartão' },
             ].map((opt) => (
-              <label
-                key={opt.id}
-                className={`min-h-[52px] p-md rounded border flex items-center gap-sm cursor-pointer ${
-                  settlementChannel === opt.id
-                    ? 'border-primary bg-surface-container-low'
-                    : 'border-outline-variant bg-surface'
-                }`}
-              >
-                <input
-                  type="radio"
-                  name="settlement-channel"
-                  checked={settlementChannel === opt.id}
-                  disabled={!isPickupAllowed || uiState === 'loading'}
-                  onChange={() => setSettlementChannel(opt.id)}
-                  className="w-5 h-5 text-primary focus:ring-secondary"
-                />
-                <span className="font-label text-label-lg text-on-surface">{opt.label}</span>
-              </label>
+              <React.Fragment key={opt.id}>
+                <label
+                  className={`min-h-[52px] p-md rounded border flex items-center gap-sm cursor-pointer ${
+                    settlementChannel === opt.id
+                      ? 'border-primary bg-surface-container-low'
+                      : 'border-outline-variant bg-surface'
+                  }`}
+                >
+                  <input
+                    type="radio"
+                    name="settlement-channel"
+                    checked={settlementChannel === opt.id}
+                    disabled={!isPickupAllowed || uiState === 'loading'}
+                    onChange={() => setSettlementChannel(opt.id)}
+                    className="w-5 h-5 text-primary focus:ring-secondary"
+                  />
+                  <span className="font-label text-label-lg text-on-surface">{opt.label}</span>
+                </label>
+                {settlementChannel === opt.id && settlementChannel !== 'cash' && (
+                  <label className="flex flex-col gap-xs max-w-xs">
+                    <span className="font-label text-label-sm text-on-surface">
+                      Referência da transação (NSU/ID)
+                    </span>
+                    <input
+                      type="text"
+                      maxLength={128}
+                      value={transactionReference}
+                      onChange={(event) => setTransactionReference(event.target.value)}
+                      disabled={!isPickupAllowed || uiState === 'loading'}
+                      className="min-h-[44px] rounded border border-outline-variant bg-surface px-md"
+                      placeholder="Informe o NSU ou ID da transação"
+                    />
+                  </label>
+                )}
+              </React.Fragment>
             ))}
           </div>
           <label className="flex flex-col gap-xs max-w-xs">
@@ -304,6 +325,7 @@ export const CounterPickupPanel: React.FC<CounterPickupPanelProps> = ({
               (!paymentSettled &&
                 (!amountPaidBrl.trim() ||
                   Number(amountPaidBrl.replace(',', '.')) < order.totalBrl)) ||
+              (settlementChannel !== 'cash' && !transactionReference.trim()) ||
               uiState === 'loading'
             }
             className="inline-flex items-center justify-center gap-sm min-h-[48px] px-xl rounded bg-primary text-on-primary font-label text-label-lg hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-50"

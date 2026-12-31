@@ -13,6 +13,7 @@ export interface HttpRequest {
     payment_settled?: unknown;
     payment_method?: unknown;
     amount_paid?: unknown;
+    transaction_reference?: unknown;
     target_state?: unknown;
   };
   auth?: {
@@ -42,6 +43,7 @@ const pickupConfirmBodySchema = z.object({
   payment_settled: z.boolean().optional(),
   payment_method: z.enum(["PIX", "CARD", "CASH"]).optional(),
   amount_paid: z.number().int().nonnegative().optional(),
+  transaction_reference: z.string().trim().min(1).max(128).optional(),
   target_state: z.enum(["EmSeparacao", "Entregue"]).optional(),
 });
 
@@ -123,6 +125,7 @@ export function createPickupConfirmHandler(repo: PickupRepository, logger: Struc
           paymentSettled: parsedBody.data.payment_settled ?? false,
           paymentMethod: parsedBody.data.payment_method,
           amountPaidCents: parsedBody.data.amount_paid,
+          transactionReference: parsedBody.data.transaction_reference,
           targetState: parsedBody.data.target_state,
         },
         repo,

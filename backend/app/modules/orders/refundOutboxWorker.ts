@@ -5,6 +5,7 @@ import {
   type RefundGateway,
   type StructuredLogger,
 } from './cancelOrderService.js';
+import { consolidateRefundStatus } from './refundStatusConsolidation.js';
 
 export type RefundOutboxStatus =
   | 'PENDING'
@@ -18,6 +19,7 @@ export type RefundOutboxStatus =
 export interface RefundOutboxEntry {
   id: string;
   order_id: string;
+  payment_intent_id: string | null;
   amount_cents: number;
   reason: string;
   provider_reference: string | null;
@@ -163,13 +165,15 @@ export async function executeConfirmedRefundTransaction(
   const outboxResult = await client.query<{
     id: string;
     status: RefundOutboxStatus;
+    payment_intent_id: string | null;
+    reason: string;
     confirmation_origin: string | null;
     locked_by: string | null;
     lease_token: string | null;
     lease_until: Date | string | null;
     terminal_at: Date | string | null;
   }>(
-    `SELECT id, status, confirmation_origin, locked_by, lease_token, lease_until, terminal_at
+    `SELECT id, status, payment_intent_id, reason, confirmation_origin, locked_by, lease_token, lease_until, terminal_at
      FROM refund_outbox
      WHERE id = $1::uuid
      FOR UPDATE`,
@@ -202,34 +206,48 @@ export async function executeConfirmedRefundTransaction(
     }
   }
 
-  const orderUpdate = await client.query(
-    `UPDATE orders
-     SET status = 'Cancelado',
-         cancelled_at = COALESCE(cancelled_at, NOW()),
-         cancelled_reason = COALESCE(cancelled_reason, $2),
-         payment_status = 'REFUNDED',
-         refund_status = 'REFUNDED',
-         refund_reference = $3,
-         reservation_expires_at = NULL,
-         pickup_deadline_at = NULL,
-         updated_at = NOW()
-     WHERE order_id = $1::uuid
-       AND status IN ('PendentePix','PendenteCartao','AguardandoPagamento',
-                      'PagamentoAprovado','EmSeparacao','PendenteRetirada','Cancelado')
-       AND (refund_status IS DISTINCT FROM 'REFUNDED' OR refund_reference IS NULL OR refund_reference = $3)`,
-    [params.orderId, params.reason, reference]
-  );
+  const isPaidDuplicate =
+    outbox.payment_intent_id !== null &&
+    outbox.reason === 'LATE_PAYMENT_DUPLICATE';
+  const orderUpdate = isPaidDuplicate
+    ? await client.query(
+        `UPDATE orders
+         SET payment_status = CASE
+               WHEN status = 'Cancelado' THEN 'REFUND_PENDING'
+               ELSE 'PAID'
+             END,
+             updated_at = NOW()
+         WHERE order_id = $1::uuid
+           AND refund_status = 'PENDING'`,
+        [params.orderId]
+      )
+    : await client.query(
+        `UPDATE orders
+         SET status = 'Cancelado',
+             cancelled_at = COALESCE(cancelled_at, NOW()),
+             cancelled_reason = COALESCE(cancelled_reason, $2),
+             payment_status = 'REFUND_PENDING',
+             refund_status = 'PENDING',
+             reservation_expires_at = NULL,
+             pickup_deadline_at = NULL,
+             updated_at = NOW()
+         WHERE order_id = $1::uuid
+           AND status IN ('PendentePix','PendenteCartao','AguardandoPagamento',
+                          'PagamentoAprovado','EmSeparacao','PendenteRetirada','Cancelado')`,
+        [params.orderId, params.reason]
+      );
   if ((orderUpdate.rowCount ?? 0) !== 1) {
     throw new Error('REFUND_ORDER_UPDATE_REJECTED');
   }
 
-  const items = await client.query<{ sku_id: string; quantity: number }>(
-    `SELECT sku_id, quantity FROM order_items WHERE order_id = $1::uuid`,
-    [params.orderId]
-  );
-  for (const item of [...items.rows].sort((a, b) =>
-    String(a.sku_id).localeCompare(String(b.sku_id), undefined, { numeric: true })
-  )) {
+  if (!isPaidDuplicate) {
+    const items = await client.query<{ sku_id: string; quantity: number }>(
+      `SELECT sku_id, quantity FROM order_items WHERE order_id = $1::uuid`,
+      [params.orderId]
+    );
+    for (const item of [...items.rows].sort((a, b) =>
+      String(a.sku_id).localeCompare(String(b.sku_id), undefined, { numeric: true })
+    )) {
     // Distingue movimentação já existente de falha real antes de inserir.
     const existingMovement = await client.query<{ id: string }>(
       `SELECT id
@@ -263,6 +281,7 @@ export async function executeConfirmedRefundTransaction(
         throw new Error('REFUND_INVENTORY_UPDATE_REJECTED');
       }
     }
+  }
   }
 
   if (params.mode === 'WORKER') {
@@ -329,6 +348,8 @@ export async function executeConfirmedRefundTransaction(
     }
   }
 
+  const consolidatedStatus = await consolidateRefundStatus(client, params.orderId);
+
   const auditInsert = await client.query(
     `INSERT INTO audit_logs (
        request_id, actor_id, actor_role, order_id, event_type, before_state, after_state
@@ -340,8 +361,8 @@ export async function executeConfirmedRefundTransaction(
       params.orderId,
       JSON.stringify({ status: order.status, outbox_status: outbox.status }),
       JSON.stringify({
-        status: 'Cancelado',
-        refund_status: 'REFUNDED',
+        status: order.status,
+        refund_status: consolidatedStatus,
         refund_reference: reference,
         confirmation_origin: 'AUTOMATIC',
         reprocessed: params.mode === 'REPROCESS_RECONCILED',
@@ -403,9 +424,10 @@ export async function reprocessTerminalRefundOutbox(params: {
     status: RefundOutboxStatus;
     provider_reference: string | null;
     provider_result: string | null;
+    payment_intent_id: string | null;
     terminal_at: string | null;
   }>(
-    `SELECT id, order_id, reason, status, provider_reference, provider_result, terminal_at
+    `SELECT id, order_id, reason, status, provider_reference, provider_result, payment_intent_id, terminal_at
      FROM refund_outbox
      WHERE order_id = $1::uuid`,
     [orderId]
@@ -446,6 +468,7 @@ export async function reprocessTerminalRefundOutbox(params: {
       reconciled = await gateway.getRefundStatus({
         orderId,
         reference: current.provider_reference,
+        paymentIntentId: current.payment_intent_id,
       });
       logger.info({
         request_id: requestId,
@@ -655,7 +678,7 @@ export function createRefundOutboxWorker(
 
       // Reivindicação sob demanda (1 item por vez) evita expiração de lease em fila longa.
       const result = await client.query<RefundOutboxEntry>(
-        `SELECT id, order_id, amount_cents, reason, provider_reference, provider_result,
+        `SELECT id, order_id, payment_intent_id, amount_cents, reason, provider_reference, provider_result,
                 attempt_count, idempotency_key, confirmation_origin, confirmed_by, lease_token
          FROM refund_outbox
          WHERE terminal_at IS NULL
@@ -887,6 +910,7 @@ export function createRefundOutboxWorker(
       if ((updateResult.rowCount ?? 0) !== 1) {
         throw new Error('REFUND_OUTBOX_LOCK_MISMATCH');
       }
+      await consolidateRefundStatus(client, entry.order_id);
 
       if (isTerminal) {
         logger.warn({
@@ -961,6 +985,7 @@ export function createRefundOutboxWorker(
           const reconciled = await gateway.getRefundStatus({
             orderId: entry.order_id,
             reference: entry.provider_reference,
+            paymentIntentId: entry.payment_intent_id,
           });
           logger.info({
             request_id: `refund-worker-${entry.id}`,
@@ -975,6 +1000,28 @@ export function createRefundOutboxWorker(
 
           if (entry.provider_reference || reconciled.status !== 'UNKNOWN') {
             await handleReconciledStatus(entry, reconciled, entry.provider_reference);
+            return;
+          }
+          if (reconciled.status === 'UNKNOWN') {
+            const retried = await gateway.refundOrder({
+              orderId: entry.order_id,
+              amountCents: entry.amount_cents,
+              reason: entry.reason,
+              requestId: entry.idempotency_key,
+              paymentIntentId: entry.payment_intent_id,
+            });
+            if (retried.status === 'REFUNDED' && retried.reference) {
+              await persistReference(entry, retried.reference, 'REFUNDED');
+              await confirmInPostgres(entry, retried.reference);
+            } else if (retried.status === 'REJECTED') {
+              await failInPostgres(entry, 'REFUND_REJECTED_BY_PROVIDER', 'REJECTED');
+            } else {
+              await failInPostgres(
+                entry,
+                retried.status === 'UNKNOWN' ? 'REFUND_RESULT_UNKNOWN' : 'REFUND_RESPONSE_PENDING',
+                retried.status === 'UNKNOWN' ? 'UNKNOWN' : 'PENDING'
+              );
+            }
             return;
           }
         } catch (error) {
@@ -1010,12 +1057,35 @@ export function createRefundOutboxWorker(
       let gatewayReference = entry.provider_reference;
       let gatewayConfirmed = false;
 
+      let effectivePaymentIntentId = entry.payment_intent_id;
+      if (!effectivePaymentIntentId && typeof pool.query === 'function') {
+        const settled = await pool.query<{ payment_intent_id: string | null }>(
+          `SELECT COALESCE(
+             o.settled_payment_intent_id,
+             (
+               SELECT pi.payment_intent_id
+               FROM payment_intents pi
+               WHERE pi.order_id = o.order_id
+                 AND pi.status = 'PAID'
+               ORDER BY pi.paid_at ASC NULLS LAST, pi.created_at ASC
+               LIMIT 1
+             )
+           ) AS payment_intent_id
+           FROM orders o
+           WHERE o.order_id = $1::uuid
+             AND o.payment_status IN ('PAID', 'REFUND_PENDING')`,
+          [entry.order_id]
+        );
+        effectivePaymentIntentId = settled.rows[0]?.payment_intent_id ?? null;
+      }
+
       try {
         const result = await gateway.refundOrder({
           orderId: entry.order_id,
           amountCents: entry.amount_cents,
           reason: entry.reason,
           requestId: entry.idempotency_key,
+          paymentIntentId: effectivePaymentIntentId,
         });
         gatewayReference = result.reference ?? gatewayReference;
         if (gatewayReference) {
@@ -1031,6 +1101,7 @@ export function createRefundOutboxWorker(
           const reconciled = await gateway.getRefundStatus({
             orderId: entry.order_id,
             reference: gatewayReference,
+            paymentIntentId: effectivePaymentIntentId,
           });
           logger.info({
             request_id: `refund-worker-${entry.id}`,
@@ -1065,7 +1136,30 @@ export function createRefundOutboxWorker(
             const reconciled = await gateway.getRefundStatus({
               orderId: entry.order_id,
               reference: gatewayReference,
+              paymentIntentId: effectivePaymentIntentId,
             });
+            if (reconciled.status === 'UNKNOWN') {
+              const retried = await gateway.refundOrder({
+                orderId: entry.order_id,
+                amountCents: entry.amount_cents,
+                reason: entry.reason,
+                requestId: entry.idempotency_key,
+                paymentIntentId: effectivePaymentIntentId,
+              });
+              if (retried.status === 'REFUNDED' && retried.reference) {
+                await persistReference(entry, retried.reference, 'REFUNDED');
+                await confirmInPostgres(entry, retried.reference);
+              } else if (retried.status === 'REJECTED') {
+                await failInPostgres(entry, 'REFUND_REJECTED_BY_PROVIDER', 'REJECTED');
+              } else {
+                await failInPostgres(
+                  entry,
+                  retried.status === 'UNKNOWN' ? 'REFUND_RESULT_UNKNOWN' : 'REFUND_RESPONSE_PENDING',
+                  retried.status === 'UNKNOWN' ? 'UNKNOWN' : 'PENDING'
+                );
+              }
+              return;
+            }
             logger.info({
               request_id: `refund-worker-${entry.id}`,
               actor_id: workerId,

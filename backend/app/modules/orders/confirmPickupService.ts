@@ -20,6 +20,7 @@ export interface ConfirmPickupInput {
   paymentSettled: boolean;
   paymentMethod?: "PIX" | "CARD" | "CASH";
   amountPaidCents?: number;
+  transactionReference?: string;
   targetState?: "EmSeparacao" | "Entregue";
 }
 
@@ -155,25 +156,61 @@ export async function confirmPickupService(
       }
       trustedPaymentMethod = "CASH";
       trustedAmountCents = input.amountPaidCents as number;
+      if (repo.recordManualPayment) {
+        await repo.recordManualPayment(tx, {
+          orderId: order.orderId,
+          paymentMethod: "CASH",
+          amountPaidCents: input.amountPaidCents as number,
+          transactionReference: null,
+          actorId: input.actorId,
+          requestId: input.requestId,
+        });
+      }
     } else if (input.paymentMethod === "PIX" || input.paymentMethod === "CARD") {
-      const intent = repo.findTrustedPaymentIntent
-        ? await repo.findTrustedPaymentIntent(tx, order.orderId, input.paymentMethod)
-        : null;
-      if (
-        !intent ||
-        intent.status !== "PAID" ||
-        intent.amountCents < order.totalCents ||
-        !intent.providerPaymentId
-      ) {
+      const reference = input.transactionReference?.trim();
+      const hasAmount = Number.isSafeInteger(input.amountPaidCents) &&
+        (input.amountPaidCents ?? 0) >= order.totalCents &&
+        (input.amountPaidCents ?? 0) > 0;
+      if (!hasAmount) {
+        throw new PickupDomainError(
+          400,
+          "PAYMENT_SETTLEMENT_REQUIRED",
+          `${input.paymentMethod} exige valor inteiro em centavos suficiente.`
+        );
+      }
+      if (!reference) {
+        throw new PickupDomainError(
+          400,
+          "TRANSACTION_REFERENCE_REQUIRED",
+          "Informe o NSU ou ID da transação para pagamento presencial por Pix ou cartão."
+        );
+      }
+      if (repo.recordManualPayment) {
+        const recorded = await repo.recordManualPayment(tx, {
+          orderId: order.orderId,
+          paymentMethod: input.paymentMethod,
+          amountPaidCents: input.amountPaidCents as number,
+          transactionReference: reference,
+          actorId: input.actorId,
+          requestId: input.requestId,
+        });
+        if (!recorded) {
+          throw new PickupDomainError(
+            409,
+            "TRANSACTION_REFERENCE_ALREADY_USED",
+            "Esta referência de transação já foi utilizada em outro pedido."
+          );
+        }
+      } else {
         throw new PickupDomainError(
           409,
-          "PAYMENT_PROVIDER_CONFIRMATION_REQUIRED",
-          `${input.paymentMethod} exige confirmação persistida do provedor antes da retirada.`
+          "MANUAL_PAYMENT_PERSISTENCE_UNAVAILABLE",
+          "A quitação manual PIX/cartão não está disponível neste repositório."
         );
       }
       trustedPaymentMethod = input.paymentMethod;
-      trustedAmountCents = intent.amountCents;
-      trustedTransactionId = intent.providerPaymentId;
+      trustedAmountCents = input.amountPaidCents as number;
+      trustedTransactionId = reference;
     } else {
       throw new PickupDomainError(
         400,
@@ -227,6 +264,7 @@ export async function confirmPickupService(
         paymentMethod: trustedPaymentMethod,
         amountPaidCents: trustedAmountCents,
         providerTransactionId: trustedTransactionId,
+        paymentOrigin: "MANUAL_COUNTER",
         confirmedByActorId: input.actorId,
         itemsCount: sortedItems.length,
       },

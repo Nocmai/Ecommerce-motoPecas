@@ -24,6 +24,11 @@ export const MIGRATION_FILES = [
   'us19_refund_outbox_worker.sql',
   'us20_refund_reconciliation.sql',
   'us21_refund_outbox_p0_3.sql',
+  'us22_manual_payment_and_refund_evidence.sql',
+  'us23_late_paid_delivery_duplicate_refund.sql',
+  'us24_paid_duplicate_refund_multiple_intents.sql',
+  'us25_settled_payment_intent.sql',
+  'us26_centralized_refund_status.sql',
   'create_visitor_carts.sql',
 ] as const;
 

@@ -101,8 +101,8 @@ export class CheckoutPaymentsRepository {
         [paymentIntentId]
       );
       if (!owner.rows[0]) throw new Error('PAYMENT_INTENT_NOT_FOUND');
-      const orderResult = await client.query<{ status: string }>(
-        `SELECT status
+      const orderResult = await client.query<{ status: string; payment_status: string }>(
+        `SELECT status, payment_status
          FROM orders
          WHERE order_id = $1::uuid
          FOR UPDATE`,
@@ -110,8 +110,12 @@ export class CheckoutPaymentsRepository {
       );
       if (!orderResult.rows[0]) throw new Error('PAYMENT_ORDER_NOT_FOUND');
 
-      const lockedIntent = await client.query<{ status: string; expires_at: Date | string | null }>(
-        `SELECT status, expires_at
+      const lockedIntent = await client.query<{
+        status: string;
+        expires_at: Date | string | null;
+        amount_cents: number;
+      }>(
+        `SELECT status, expires_at, amount_cents
          FROM payment_intents
          WHERE payment_intent_id = $1::uuid
          FOR UPDATE`,
@@ -151,7 +155,14 @@ export class CheckoutPaymentsRepository {
         ['PendentePix', 'PendenteCartao', 'AguardandoPagamento'].includes(orderResult.rows[0].status);
 
       if (status === 'PAID' && !mayAcceptPayment) {
-        await this.markLatePaymentRefundPending(client, owner.rows[0].order_id, paymentIntentId, null);
+        await this.markLatePaymentRefundPending(
+          client,
+          owner.rows[0].order_id,
+          paymentIntentId,
+          null,
+          lockedIntent.rows[0].amount_cents,
+          orderResult.rows[0].payment_status
+        );
         const expired = await client.query(
           `UPDATE payment_intents
            SET status = CASE WHEN status = 'PENDING' THEN 'EXPIRED' ELSE status END,
@@ -194,7 +205,7 @@ export class CheckoutPaymentsRepository {
       const intent = result.rows[0] as PaymentIntentRow | undefined;
       if (!intent) throw new Error('PAYMENT_INTENT_NOT_FOUND');
       if (status === 'PAID') {
-        const updatedOrder = await this.markOrderPaid(client, intent.orderId);
+        const updatedOrder = await this.markOrderPaid(client, intent.orderId, paymentIntentId);
         if (!updatedOrder) throw new Error('PAYMENT_ORDER_NOT_PAYABLE');
       }
       await client.query('COMMIT');
@@ -240,8 +251,8 @@ export class CheckoutPaymentsRepository {
         throw new Error('PAYMENT_INTENT_NOT_FOUND');
       }
 
-      const lockedOrder = await client.query<{ status: string }>(
-        `SELECT status
+      const lockedOrder = await client.query<{ status: string; payment_status: string }>(
+        `SELECT status, payment_status
          FROM orders
          WHERE order_id = $1::uuid
          FOR UPDATE`,
@@ -256,8 +267,9 @@ export class CheckoutPaymentsRepository {
         status: string;
         expires_at: Date | string | null;
         order_id: string;
+        amount_cents: number;
       }>(
-        `SELECT status, expires_at, order_id
+        `SELECT status, expires_at, order_id, amount_cents
          FROM payment_intents
          WHERE payment_intent_id = $1::uuid
          FOR UPDATE`,
@@ -287,6 +299,7 @@ export class CheckoutPaymentsRepository {
         'AguardandoPagamento',
       ].includes(lockedOrder.rows[0].status);
       if (
+        lockedOrder.rows[0].payment_status === 'PAID' ||
         row.status !== 'PENDING' ||
         (expiredAt !== null && expiredAt < Date.now()) ||
         !orderCanBePaid
@@ -302,7 +315,9 @@ export class CheckoutPaymentsRepository {
           client,
           row.order_id,
           input.paymentIntentId,
-          input.eventId
+          input.eventId,
+          locked.rows[0].amount_cents,
+          lockedOrder.rows[0].payment_status
         );
         await client.query('COMMIT');
         return { duplicate: false, status: 'REFUND_PENDING' };
@@ -319,7 +334,7 @@ export class CheckoutPaymentsRepository {
         await client.query('ROLLBACK');
         throw new Error('PAYMENT_INTENT_STATE_CONFLICT');
       }
-      const orderUpdated = await this.markOrderPaid(client, row.order_id);
+      const orderUpdated = await this.markOrderPaid(client, row.order_id, input.paymentIntentId);
       if (!orderUpdated) {
         await client.query('ROLLBACK');
         throw new Error('PAYMENT_ORDER_NOT_PAYABLE');
@@ -339,8 +354,51 @@ export class CheckoutPaymentsRepository {
     client: PoolClient,
     orderId: string,
     paymentIntentId: string,
-    eventId: string | null
+    eventId: string | null,
+    amountCents: number,
+    orderPaymentStatus: string
   ): Promise<void> {
+    if (orderPaymentStatus === 'PAID') {
+      await client.query(
+        `UPDATE orders
+         SET refund_status = 'PENDING',
+             updated_at = NOW()
+         WHERE order_id = $1::uuid
+           AND payment_status = 'PAID'
+           AND status <> 'Cancelado'`,
+        [orderId]
+      );
+
+      await client.query(
+        `INSERT INTO refund_outbox (
+           order_id, amount_cents, reason, status, idempotency_key, payment_intent_id
+         )
+         VALUES (
+           $1::uuid, $2, 'LATE_PAYMENT_DUPLICATE', 'PENDING',
+           $3, $4::uuid
+         )
+         ON CONFLICT (payment_intent_id) WHERE payment_intent_id IS NOT NULL DO UPDATE
+         SET amount_cents = EXCLUDED.amount_cents,
+             status = CASE WHEN refund_outbox.status = 'REFUNDED' THEN refund_outbox.status ELSE 'PENDING' END,
+             updated_at = NOW()`,
+        [
+          orderId,
+          amountCents,
+          `late-refund-${paymentIntentId}`,
+          paymentIntentId,
+        ]
+      );
+
+      await this.insertLatePaymentAudit(
+        client,
+        orderId,
+        paymentIntentId,
+        eventId,
+        'LATE_PAID_DELIVERY_REFUND_REQUIRED'
+      );
+      return;
+    }
+
     const updated = await client.query(
       `UPDATE orders
        SET payment_status = 'REFUND_PENDING',
@@ -352,24 +410,45 @@ export class CheckoutPaymentsRepository {
     );
     if (updated.rowCount !== 1) return;
 
+    await this.insertLatePaymentAudit(
+      client,
+      orderId,
+      paymentIntentId,
+      eventId,
+      'LATE_PAYMENT_REFUND_REQUIRED'
+    );
+  }
+
+  private async insertLatePaymentAudit(
+    client: PoolClient,
+    orderId: string,
+    paymentIntentId: string,
+    eventId: string | null,
+    eventType: 'LATE_PAYMENT_REFUND_REQUIRED' | 'LATE_PAID_DELIVERY_REFUND_REQUIRED'
+  ): Promise<void> {
     const auditRequestId =
       eventId && eventId.length <= 64 ? eventId : `late-${paymentIntentId}`.slice(0, 64);
     await client.query(
       `INSERT INTO audit_logs (
          request_id, actor_id, actor_role, order_id, event_type,
          before_state, after_state, metadata
-       ) VALUES ($1, 'payment-webhook', 'system', $2::uuid, 'LATE_PAYMENT_REFUND_REQUIRED',
-                 jsonb_build_object('payment_intent_id', $3::text),
+       ) VALUES ($1, 'payment-webhook', 'system', $2::uuid, $3,
+                 jsonb_build_object('payment_intent_id', $4::text),
                  jsonb_build_object('payment_status', 'REFUND_PENDING'),
-                 jsonb_build_object('event_id', $4::text))`,
-      [auditRequestId, orderId, paymentIntentId, eventId]
+                 jsonb_build_object('event_id', $5::text))`,
+      [auditRequestId, orderId, eventType, paymentIntentId, eventId]
     );
   }
 
-  private async markOrderPaid(client: PoolClient, orderId: string): Promise<boolean> {
+  private async markOrderPaid(
+    client: PoolClient,
+    orderId: string,
+    paymentIntentId: string
+  ): Promise<boolean> {
     const result = await client.query(
       `UPDATE orders
        SET payment_status = 'PAID',
+           settled_payment_intent_id = COALESCE(settled_payment_intent_id, $2::uuid),
            status = CASE
              WHEN fulfillment_mode = 'BALCAO' AND status = 'AguardandoPagamento'
                THEN 'PendenteRetirada'
@@ -387,7 +466,7 @@ export class CheckoutPaymentsRepository {
        WHERE order_id = $1::uuid
          AND status IN ('PendentePix', 'PendenteCartao', 'AguardandoPagamento')
          AND payment_status = 'PENDING'`,
-      [orderId]
+      [orderId, paymentIntentId]
     );
     return result.rowCount === 1;
   }

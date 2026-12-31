@@ -87,6 +87,9 @@ function createInMemoryRepo(
     async insertAuditLog(_tx, entry) {
       pendingAuditLogs.push(entry as unknown as Record<string, unknown>);
     },
+    async recordManualPayment(_tx, payment) {
+      return payment.transactionReference !== null;
+    },
   };
 
   return {
@@ -413,8 +416,72 @@ describe("US06b — Confirmação de Retirada e Pagamento no Balcão (RN-01)", (
       body: { payment_method: "PIX", amount_paid: 5000 },
       auth: { actorId: "attendant-1", role: "atendente" },
     });
-    expect(res.status).toBe(409);
-    expect(res.body.code).toBe("PAYMENT_PROVIDER_CONFIRMATION_REQUIRED");
+    expect(res.status).toBe(400);
+    expect(res.body.code).toBe("TRANSACTION_REFERENCE_REQUIRED");
+  });
+
+  it("rejeita PIX presencial sem transaction_reference", async () => {
+    const logger = { info: vi.fn(), warn: vi.fn() };
+    const { repo } = createInMemoryRepo({
+      orderId: "ord-pix-no-ref",
+      status: "PendenteRetirada",
+      fulfillmentMode: "BALCAO",
+      paymentStatus: "PENDING",
+      totalCents: 5000,
+      items: [{ skuId: "104", quantity: 1 }],
+    });
+    const res = await createPickupConfirmHandler(repo, logger)({
+      headers: { "x-request-id": "req-pix-no-ref" },
+      params: { order_id: "ord-pix-no-ref" },
+      body: { payment_method: "PIX", amount_paid: 5000 },
+      auth: { actorId: "attendant-1", role: "atendente" },
+    });
+    expect(res.status).toBe(400);
+    expect(res.body.code).toBe("TRANSACTION_REFERENCE_REQUIRED");
+  });
+
+  it("aceita PIX presencial suficiente com referência e rejeita a mesma referência em outro pedido", async () => {
+    const logger = { info: vi.fn(), warn: vi.fn() };
+    const refs = new Set<string>();
+    const first = createInMemoryRepo({
+      orderId: "ord-pix-ref-1",
+      status: "PendenteRetirada",
+      fulfillmentMode: "BALCAO",
+      paymentStatus: "PENDING",
+      totalCents: 5000,
+      items: [{ skuId: "104", quantity: 1 }],
+    }, [["104", 4]]);
+    first.repo.recordManualPayment = async (_tx, payment) => {
+      if (refs.has(payment.transactionReference)) return false;
+      refs.add(payment.transactionReference);
+      return true;
+    };
+    const ok = await createPickupConfirmHandler(first.repo, logger)({
+      headers: { "x-request-id": "req-pix-ref-1" },
+      params: { order_id: "ord-pix-ref-1" },
+      body: { payment_method: "PIX", amount_paid: 5000, transaction_reference: "PIX-NSU-123" },
+      auth: { actorId: "attendant-1", role: "atendente" },
+    });
+    expect(ok.status).toBe(200);
+
+    const second = createInMemoryRepo({
+      orderId: "ord-pix-ref-2",
+      status: "PendenteRetirada",
+      fulfillmentMode: "BALCAO",
+      paymentStatus: "PENDING",
+      totalCents: 5000,
+      items: [{ skuId: "104", quantity: 1 }],
+    }, [["104", 4]]);
+    second.repo.recordManualPayment = async (_tx, payment) =>
+      !refs.has(payment.transactionReference) && refs.add(payment.transactionReference) !== undefined;
+    const duplicate = await createPickupConfirmHandler(second.repo, logger)({
+      headers: { "x-request-id": "req-pix-ref-2" },
+      params: { order_id: "ord-pix-ref-2" },
+      body: { payment_method: "PIX", amount_paid: 5000, transaction_reference: "PIX-NSU-123" },
+      auth: { actorId: "attendant-1", role: "atendente" },
+    });
+    expect(duplicate.status).toBe(409);
+    expect(duplicate.body.code).toBe("TRANSACTION_REFERENCE_ALREADY_USED");
   });
 
   it("rejeita cartão pendente sem transação confirmada", async () => {
@@ -433,8 +500,8 @@ describe("US06b — Confirmação de Retirada e Pagamento no Balcão (RN-01)", (
       body: { payment_method: "CARD", amount_paid: 5000 },
       auth: { actorId: "attendant-1", role: "atendente" },
     });
-    expect(res.status).toBe(409);
-    expect(res.body.code).toBe("PAYMENT_PROVIDER_CONFIRMATION_REQUIRED");
+    expect(res.status).toBe(400);
+    expect(res.body.code).toBe("TRANSACTION_REFERENCE_REQUIRED");
   });
 
   it("rejeita dinheiro insuficiente no balcão", async () => {

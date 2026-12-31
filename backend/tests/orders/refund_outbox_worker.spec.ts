@@ -32,12 +32,13 @@ function createPoolWithEntry(
   const client = {
     query: vi.fn(async (sql: string, params?: unknown[]) => {
       sqlLog.push(sql.trim().split('\n')[0]);
-      if (sql.includes('SELECT id, status, confirmation_origin, locked_by, lease_token, lease_until')) {
+      if (sql.includes('FROM refund_outbox') && sql.includes('WHERE id = $1::uuid') && sql.includes('FOR UPDATE')) {
         return {
           rows: [
             {
               id: entry?.id,
               status: options.alreadyRefundedOnConfirm ? 'REFUNDED' : 'IN_PROGRESS',
+              payment_intent_id: null,
               confirmation_origin: options.alreadyRefundedOnConfirm ? 'AUTOMATIC' : null,
               locked_by: 'refund-test',
               lease_token: activeLeaseToken,

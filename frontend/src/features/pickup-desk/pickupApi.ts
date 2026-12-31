@@ -2,6 +2,7 @@ export interface PickupConfirmRequest {
   payment_settled: boolean;
   payment_method?: "PIX" | "CARD" | "CASH";
   amount_paid?: number;
+  transaction_reference?: string;
   target_state?: "EmSeparacao" | "Entregue";
 }
 

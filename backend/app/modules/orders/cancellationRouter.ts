@@ -23,7 +23,11 @@ const cancelBodySchema = z.object({
 const manualRefundBodySchema = z.object({
   refund_reference: z.string().trim().min(1).max(128),
   justification: z.string().trim().min(5).max(500),
+  evidence: z.string().trim().min(3).max(128).optional(),
+  evidence_reference: z.string().trim().min(3).max(128).optional(),
+  duplicate_confirmed: z.boolean().optional(),
   force_recovery: z.boolean().optional(),
+  payment_intent_id: z.string().uuid().optional(),
 });
 const reprocessRefundBodySchema = z.object({
   reason: z.string().trim().min(5).max(500),
@@ -95,7 +99,10 @@ export function createOrderCancellationRouter(deps: {
             actorId: req.user.id,
             refundReference: parsedBody.data.refund_reference,
             justification: parsedBody.data.justification,
+            evidenceReference: parsedBody.data.evidence ?? parsedBody.data.evidence_reference,
+            duplicateConfirmed: parsedBody.data.duplicate_confirmed,
             forceRecovery: parsedBody.data.force_recovery,
+            paymentIntentId: parsedBody.data.payment_intent_id,
           },
           deps.gateway
         );

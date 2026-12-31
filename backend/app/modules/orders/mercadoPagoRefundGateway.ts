@@ -25,7 +25,7 @@ export function createMercadoPagoRefundGateway(
   const fetcher = config.fetcher ?? globalThis.fetch;
 
   return {
-    async getRefundStatus({ orderId, reference }) {
+    async getRefundStatus({ orderId, reference, paymentIntentId }) {
       const accessToken = (config.accessToken ?? process.env.MP_ACCESS_TOKEN)?.trim();
       if (!accessToken) {
         return { status: 'UNKNOWN', reference: reference ?? null };
@@ -33,10 +33,13 @@ export function createMercadoPagoRefundGateway(
       const intentResult = await pool.query<{ provider_payment_id: string | null }>(
         `SELECT provider_payment_id
          FROM payment_intents
-         WHERE order_id = $1::uuid
-         ORDER BY (provider_payment_id IS NOT NULL) DESC, created_at DESC
+         WHERE CASE
+                 WHEN $1::uuid IS NULL THEN order_id = $2::uuid AND status = 'PAID'
+                 ELSE payment_intent_id = $1::uuid
+               END
+         ORDER BY paid_at ASC NULLS LAST, created_at ASC
          LIMIT 1`,
-        [orderId]
+        [paymentIntentId ?? null, orderId]
       );
       const providerPaymentId = intentResult.rows[0]?.provider_payment_id;
       if (!providerPaymentId) {
@@ -67,7 +70,7 @@ export function createMercadoPagoRefundGateway(
         reference: matching.id !== undefined ? String(matching.id) : reference ?? null,
       };
     },
-    async refundOrder({ orderId, amountCents }) {
+    async refundOrder({ orderId, amountCents, paymentIntentId }) {
       const accessToken = (config.accessToken ?? process.env.MP_ACCESS_TOKEN)?.trim();
       if (!accessToken || !fetcher) {
         throw new RefundGatewayUnavailableError();
@@ -79,10 +82,13 @@ export function createMercadoPagoRefundGateway(
       }>(
         `SELECT payment_intent_id, provider_payment_id
          FROM payment_intents
-         WHERE order_id = $1::uuid
-         ORDER BY (provider_payment_id IS NOT NULL) DESC, created_at DESC
+         WHERE CASE
+                 WHEN $1::uuid IS NULL THEN order_id = $2::uuid AND status = 'PAID'
+                 ELSE payment_intent_id = $1::uuid
+               END
+         ORDER BY paid_at ASC NULLS LAST, created_at ASC
          LIMIT 1`,
-        [orderId]
+        [paymentIntentId ?? null, orderId]
       );
 
       const intentRow = intentResult.rows[0];
@@ -123,7 +129,9 @@ export function createMercadoPagoRefundGateway(
           headers: {
             Authorization: `Bearer ${accessToken}`,
             'Content-Type': 'application/json',
-            'X-Idempotency-Key': `refund-${orderId}`,
+            'X-Idempotency-Key': paymentIntentId
+              ? `refund-${paymentIntentId}`
+              : `refund-${orderId}`,
           },
           signal: AbortSignal.timeout(MERCADO_PAGO_REQUEST_TIMEOUT_MS),
           body: JSON.stringify({

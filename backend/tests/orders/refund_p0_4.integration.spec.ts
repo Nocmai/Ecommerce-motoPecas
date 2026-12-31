@@ -125,7 +125,52 @@ describePg('P0.4 - Fechamento Financeiro, Lease em Lotes, Reconciliação e Shut
   }
 
   describe('P0.4.1 - Confirmação manual e intervenção administrativa', () => {
-    it('rejeita confirmação manual quando provedor retorna PENDING, UNKNOWN, REJECTED, timeout, erro de rede ou sem referência', async () => {
+    it('permite baixa manual somente para UNKNOWN ou indisponibilidade, com evidência e declaração sem duplicidade', async () => {
+      const repo = createPostgresCancellationRepository(pool);
+      const unknown = await fixture();
+      await expect(
+        confirmManualRefund(
+          repo,
+          logger,
+          {
+            orderId: unknown.orderId,
+            requestId: 'p04-manual-unknown',
+            actorId: 'admin-1',
+            refundReference: 'mp-manual-unknown',
+            justification: 'Conferido no extrato e no painel do provedor',
+            evidenceReference: 'TICKET-MP-UNKW-1',
+            duplicateConfirmed: true,
+          },
+          {
+            refundOrder: vi.fn(),
+            getRefundStatus: vi.fn().mockResolvedValue({ status: 'UNKNOWN', reference: null }),
+          }
+        )
+      ).resolves.toMatchObject({ refund_status: 'REFUNDED', confirmation_origin: 'MANUAL' });
+
+      const unavailable = await fixture();
+      await expect(
+        confirmManualRefund(
+          repo,
+          logger,
+          {
+            orderId: unavailable.orderId,
+            requestId: 'p04-manual-unavailable',
+            actorId: 'admin-1',
+            refundReference: 'mp-manual-timeout',
+            justification: 'Conferido manualmente no relatório financeiro',
+            evidenceReference: 'FILE-EVIDENCE-2',
+            duplicateConfirmed: true,
+          },
+          {
+            refundOrder: vi.fn(),
+            getRefundStatus: vi.fn().mockRejectedValue(new Error('ETIMEDOUT')),
+          }
+        )
+      ).resolves.toMatchObject({ refund_status: 'REFUNDED', confirmation_origin: 'MANUAL' });
+    });
+
+    it('rejeita PENDING, REJECTED e exige evidência para UNKNOWN/timeout', async () => {
       const repo = createPostgresCancellationRepository(pool);
 
       // 1. PENDING
@@ -162,13 +207,15 @@ describePg('P0.4 - Fechamento Financeiro, Lease em Lotes, Reconciliação e Shut
             actorId: 'admin-1',
             refundReference: 'ref-digitada',
             justification: 'Tentativa manual com provedor unknown',
+            evidenceReference: 'EVIDENCE-UNKNOWN',
+            duplicateConfirmed: true,
           },
           {
             refundOrder: vi.fn(),
             getRefundStatus: vi.fn().mockResolvedValue({ status: 'UNKNOWN', reference: null }),
           }
         )
-      ).rejects.toMatchObject({ httpStatus: 409, code: 'REFUND_RESULT_UNKNOWN' });
+      ).resolves.toMatchObject({ refund_status: 'REFUNDED', confirmation_origin: 'MANUAL' });
 
       // 3. REJECTED
       const fRejected = await fixture();
@@ -204,21 +251,24 @@ describePg('P0.4 - Fechamento Financeiro, Lease em Lotes, Reconciliação e Shut
             actorId: 'admin-1',
             refundReference: 'ref-digitada',
             justification: 'Tentativa manual com timeout no provedor',
+            evidenceReference: 'EVIDENCE-TIMEOUT',
+            duplicateConfirmed: true,
           },
           {
             refundOrder: vi.fn(),
             getRefundStatus: vi.fn().mockRejectedValue(new Error('ETIMEDOUT')),
           }
         )
-      ).rejects.toMatchObject({ httpStatus: 503, code: 'REFUND_PROVIDER_UNAVAILABLE' });
+      ).resolves.toMatchObject({ refund_status: 'REFUNDED', confirmation_origin: 'MANUAL' });
 
       // 5. Provedor retorna REFUNDED sem referência verificável
+      const fNoRef = await fixture();
       await expect(
         confirmManualRefund(
           repo,
           logger,
           {
-            orderId: fTimeout.orderId,
+            orderId: fNoRef.orderId,
             requestId: 'p04-noref',
             actorId: 'admin-1',
             refundReference: 'ref-apenas-digitada',
@@ -230,7 +280,7 @@ describePg('P0.4 - Fechamento Financeiro, Lease em Lotes, Reconciliação e Shut
           }
         )
       ).rejects.toMatchObject({ httpStatus: 409, code: 'INVALID_REFUND_CONFIRMATION' });
-      const oTimeout = await pool.query(`SELECT payment_status FROM orders WHERE order_id=$1`, [fTimeout.orderId]);
+      const oTimeout = await pool.query(`SELECT payment_status FROM orders WHERE order_id=$1`, [fNoRef.orderId]);
       expect(oTimeout.rows[0].payment_status).toBe('REFUND_PENDING');
     });
 

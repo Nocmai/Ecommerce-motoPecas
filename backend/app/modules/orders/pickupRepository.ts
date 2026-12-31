@@ -64,6 +64,17 @@ export interface PgTransactionClient extends PgQueryable {
 export interface PickupRepository {
   withTransaction<T>(fn: (tx: PgTransactionClient) => Promise<T>): Promise<T>;
   findOrderForUpdate(tx: PgTransactionClient, orderId: string): Promise<PickupOrderRecord | null>;
+  recordManualPayment?(
+    tx: PgTransactionClient,
+    payment: {
+      orderId: string;
+      paymentMethod: "PIX" | "CARD" | "CASH";
+      amountPaidCents: number;
+      transactionReference: string | null;
+      actorId: string;
+      requestId: string;
+    }
+  ): Promise<boolean>;
   findTrustedPaymentIntent?(
     tx: PgTransactionClient,
     orderId: string,
@@ -188,6 +199,26 @@ export function createPostgresPickupRepository(pool: PgPoolLike): PickupReposito
         amountCents: Number(row.amount_cents),
         providerPaymentId: row.provider_payment_id,
       };
+    },
+
+    async recordManualPayment(tx, payment) {
+      const result = await tx.query(
+        `INSERT INTO manual_pickup_payments (
+           order_id, payment_method, amount_paid_cents, transaction_reference,
+           origin, actor_id, confirmed_by_request_id
+         ) VALUES ($1::uuid, $2, $3, $4, 'MANUAL_COUNTER', $5, $6)
+         ON CONFLICT DO NOTHING
+         RETURNING payment_id`,
+        [
+          payment.orderId,
+          payment.paymentMethod,
+          payment.amountPaidCents,
+          payment.transactionReference,
+          payment.actorId,
+          payment.requestId,
+        ]
+      );
+      return (result.rowCount ?? 0) === 1;
     },
 
     async debitStockOnPickup(tx, skuId, quantity) {

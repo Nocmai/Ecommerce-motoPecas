@@ -56,6 +56,8 @@ describePg('P0.3 - Estabilização do Refund Outbox, Concorrência e Integridade
       await pool.query(`DELETE FROM inventory_movements WHERE order_id = ANY($1::uuid[])`, [ids]);
       await pool.query(`DELETE FROM refund_outbox WHERE order_id = ANY($1::uuid[])`, [ids]);
       await pool.query(`DELETE FROM order_items WHERE order_id = ANY($1::uuid[])`, [ids]);
+      await pool.query(`UPDATE orders SET settled_payment_intent_id = NULL WHERE order_id = ANY($1::uuid[])`, [ids]);
+      await pool.query(`DELETE FROM payment_intents WHERE order_id = ANY($1::uuid[])`, [ids]);
       await pool.query(`DELETE FROM orders WHERE order_id = ANY($1::uuid[])`, [ids]);
     }
     if (createdSkus.length > 0) {
@@ -532,83 +534,120 @@ describePg('P0.3 - Estabilização do Refund Outbox, Concorrência e Integridade
     }
   });
 
-  it('12. falha REAL no PostgreSQL depois da confirmação externa recupera via reconciliação sem segundo estorno', async () => {
-    const { orderId, skuId } = await fixture();
-    const beforeQty = (await pool.query(`SELECT quantity FROM sku_inventory WHERE sku_id=$1`, [skuId])).rows[0].quantity;
+  it('12. pedido cancelado com dois Pix: duplicado 503 volta sem consultar o intent quitante', async () => {
+    const { orderId, skuId } = await fixture({
+      orderStatus: 'Cancelado',
+      paymentStatus: 'REFUND_PENDING',
+      refundStatus: 'PENDING',
+    });
+    const beforeQty = (await pool.query(
+      `SELECT quantity FROM sku_inventory WHERE sku_id=$1`,
+      [skuId]
+    )).rows[0].quantity;
 
-    let refundCalls = 0;
-    const gateway1: RefundGateway = {
-      refundOrder: vi.fn(async () => {
-        refundCalls += 1;
-        return { status: 'REFUNDED' as const, reference: 'mp-real-fail-1' };
-      }),
-      // Durante a falha inicial, simulamos que getRefundStatus ainda não foi consultado ou falha na persistência
-    };
+    const settledIntentId = crypto.randomUUID();
+    const duplicateIntentId = crypto.randomUUID();
+    await pool.query(
+      `INSERT INTO payment_intents (
+         payment_intent_id, order_id, method, amount_cents, installments, status, expires_at
+       ) VALUES
+         ($1::uuid, $2::uuid, 'PIX', 5000, 1, 'PAID', NULL),
+         ($3::uuid, $2::uuid, 'PIX', 5000, 1, 'PAID', NULL)`,
+      [settledIntentId, orderId, duplicateIntentId]
+    );
+    await pool.query(
+      `UPDATE orders SET settled_payment_intent_id = $2::uuid
+       WHERE order_id = $1::uuid`,
+      [orderId, settledIntentId]
+    );
+    await pool.query(
+      `UPDATE refund_outbox
+       SET reason = 'LATE_PAYMENT_DUPLICATE',
+           payment_intent_id = $2::uuid,
+           status = 'FAILED',
+           provider_result = 'PENDING',
+           next_attempt_at = NOW(),
+           attempt_count = 1,
+           terminal_at = NULL
+       WHERE order_id = $1::uuid`,
+      [orderId, duplicateIntentId]
+    );
+    await pool.query(
+      `INSERT INTO refund_outbox (
+         order_id, amount_cents, reason, status, idempotency_key,
+         payment_intent_id, provider_reference, terminal_at
+       ) VALUES (
+         $1::uuid, 5000, 'CUSTOMER_REQUESTED_CANCELLATION', 'REFUNDED',
+         $2, $3::uuid, $4, NOW()
+       )`,
+      [
+        orderId,
+        `settled-refund-${settledIntentId}`,
+        settledIntentId,
+        `settled-refund-${settledIntentId}`,
+      ]
+    );
 
-    // Pool proxy que deixa claimEntries e persistReference passarem, mas falha na transação de confirmação!
-    const failingConfirmPool = {
-      connect: vi.fn(async () => {
-        const realClient = await pool.connect();
+    const duplicatePosts: Array<string | null | undefined> = [];
+    const statusQueries: Array<string | null> = [];
+    let duplicatePostCount = 0;
+    const gateway: RefundGateway = {
+      refundOrder: vi.fn(async ({ paymentIntentId }) => {
+        duplicatePosts.push(paymentIntentId);
+        duplicatePostCount += 1;
+        if (duplicatePostCount === 1) {
+          throw new Error('503');
+        }
         return {
-          query: vi.fn(async (sql: string, params?: unknown[]) => {
-            if (typeof sql === 'string' && sql.includes('UPDATE orders') && sql.includes("refund_status = 'REFUNDED'")) {
-              throw new Error('SIMULATED_PG_CRASH_ON_CONFIRM');
-            }
-            return realClient.query(sql, params);
-          }),
-          release: () => realClient.release(),
+          status: 'REFUNDED' as const,
+          reference: `duplicate-refund-${duplicateIntentId}`,
         };
       }),
-    } as unknown as Pool;
-
-    const worker1 = createRefundOutboxWorker(failingConfirmPool, gateway1, logger, {
-      workerId: 'worker-crash-1',
-      intervalMs: 60_000,
-    });
-    await worker1.runOnce();
-    worker1.stop();
-
-    // Verifica que o estorno externo foi chamado 1x, a referência foi salva, mas o pedido NÃO foi confirmado ainda
-    expect(refundCalls).toBe(1);
-    const midOutbox = await pool.query(
-      `SELECT status, provider_reference, next_attempt_at FROM refund_outbox WHERE order_id=$1`,
-      [orderId]
-    );
-    expect(midOutbox.rows[0].provider_reference).toBe('mp-real-fail-1');
-    expect(midOutbox.rows[0].status).not.toBe('REFUNDED');
-
-    // Simula reinício do sistema (novo worker com pool saudável e next_attempt_at pronto)
-    await pool.query(`UPDATE refund_outbox SET next_attempt_at = NOW() WHERE order_id=$1`, [orderId]);
-    const gateway2: RefundGateway = {
-      refundOrder: vi.fn(async () => {
-        refundCalls += 1;
-        return { status: 'REFUNDED' as const, reference: 'should-never-happen' };
+      getRefundStatus: vi.fn(async ({ paymentIntentId }) => {
+        statusQueries.push(paymentIntentId);
+        return { status: 'UNKNOWN' as const, reference: null };
       }),
-      getRefundStatus: vi.fn().mockResolvedValue({ status: 'REFUNDED', reference: 'mp-real-fail-1' }),
     };
 
-    const worker2 = createRefundOutboxWorker(pool, gateway2, logger, {
-      workerId: 'worker-restart-2',
+    const worker = createRefundOutboxWorker(pool, gateway, logger, {
+      workerId: 'duplicate-503-worker',
       intervalMs: 60_000,
+      maxAttempts: 3,
     });
-    await worker2.runOnce();
-    worker2.stop();
+    await worker.runOnce();
+    worker.stop();
 
-    // Nenhum segundo estorno foi executado, e o banco foi reconciliado e atualizado!
-    expect(refundCalls).toBe(1);
-    expect(gateway2.refundOrder).not.toHaveBeenCalled();
-    expect(gateway2.getRefundStatus).toHaveBeenCalledWith({
-      orderId,
-      reference: 'mp-real-fail-1',
+    expect(duplicatePostCount).toBe(2);
+    expect(duplicatePosts).toEqual([duplicateIntentId, duplicateIntentId]);
+    expect(statusQueries).toEqual([duplicateIntentId]);
+    expect(statusQueries).not.toContain(settledIntentId);
+
+    const finalOutbox = await pool.query(
+      `SELECT status, payment_intent_id, provider_reference
+       FROM refund_outbox
+       WHERE order_id=$1 AND payment_intent_id=$2::uuid`,
+      [orderId, duplicateIntentId]
+    );
+    expect(finalOutbox.rows[0]).toMatchObject({
+      status: 'REFUNDED',
+      payment_intent_id: duplicateIntentId,
+      provider_reference: `duplicate-refund-${duplicateIntentId}`,
     });
 
-    const finalOutbox = await pool.query(`SELECT status, provider_reference FROM refund_outbox WHERE order_id=$1`, [orderId]);
-    const finalOrder = await pool.query(`SELECT status, refund_status, refund_reference FROM orders WHERE order_id=$1`, [orderId]);
-    const afterQty = (await pool.query(`SELECT quantity FROM sku_inventory WHERE sku_id=$1`, [skuId])).rows[0].quantity;
+    const finalOrder = await pool.query(
+      `SELECT status, refund_status FROM orders WHERE order_id=$1`,
+      [orderId]
+    );
+    expect(finalOrder.rows[0]).toEqual({
+      status: 'Cancelado',
+      refund_status: 'REFUNDED',
+    });
 
-    expect(finalOutbox.rows[0]).toMatchObject({ status: 'REFUNDED', provider_reference: 'mp-real-fail-1' });
-    expect(finalOrder.rows[0]).toMatchObject({ status: 'Cancelado', refund_status: 'REFUNDED', refund_reference: 'mp-real-fail-1' });
-    expect(afterQty).toBe(beforeQty + 1);
+    const afterQty = (await pool.query(
+      `SELECT quantity FROM sku_inventory WHERE sku_id=$1`,
+      [skuId]
+    )).rows[0].quantity;
+    expect(afterQty).toBe(beforeQty);
   });
 
   it('13. recuperação após reinicialização do worker com registro IN_PROGRESS abandonado', async () => {

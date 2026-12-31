@@ -10,6 +10,7 @@ export interface OrderForCancellation {
   total_cents: number;
   refund_status: string | null;
   refund_reference: string | null;
+  settled_payment_intent_id: string | null;
   guest_cancel_token_hash: string | null;
   guest_otp_hash: string | null;
   guest_otp_expires_at: string | null;
@@ -34,6 +35,10 @@ export interface CancellationAuditEntry {
 
 export interface CancellationRepository {
   withTransaction<T>(fn: (client: PoolClient) => Promise<T>): Promise<T>;
+  findSettledPaymentIntent?(
+    client: PoolClient,
+    orderId: string
+  ): Promise<string | null>;
   lockOrderForCancellation(client: PoolClient, orderId: string): Promise<OrderForCancellation | null>;
   restoreInventoryItems(
     client: PoolClient,
@@ -44,6 +49,7 @@ export interface CancellationRepository {
     client: PoolClient,
     params: {
       orderId: string;
+      outboxId?: string | null;
       reason: string;
       refundStatus: 'NOT_REQUIRED' | 'PENDING' | 'REFUNDED' | 'FAILED';
       refundReference: string | null;
@@ -55,16 +61,19 @@ export interface CancellationRepository {
   ): Promise<boolean>;
   markRefundConfirmed(
     client: PoolClient,
-    params: { orderId: string; refundReference: string }
+    params: { orderId: string; refundReference: string; outboxId?: string | null }
   ): Promise<boolean>;
   confirmRefundOutboxManually?(
     client: PoolClient,
     params: {
       orderId: string;
+      outboxId?: string | null;
       refundReference: string;
       confirmedBy: string;
       requestId: string;
       justification?: string;
+      evidenceReference?: string;
+      duplicateConfirmed?: boolean;
       recoveryLeaseToken?: string;
     }
   ): Promise<boolean>;
@@ -89,9 +98,12 @@ export interface CancellationRepository {
     }
   ): Promise<boolean>;
   findRefundOutboxByOrderId?(
-    orderId: string
+    orderId: string,
+    paymentIntentId?: string | null
   ): Promise<{
     id: string;
+    payment_intent_id: string | null;
+    reason: string;
     status: string;
     provider_reference: string | null;
     locked_by: string | null;
@@ -102,9 +114,12 @@ export interface CancellationRepository {
   } | null>;
   lockRefundOutboxForOrder?(
     client: PoolClient,
-    orderId: string
+    orderId: string,
+    paymentIntentId?: string | null
   ): Promise<{
     id: string;
+    payment_intent_id: string | null;
+    reason: string;
     status: string;
     provider_reference: string | null;
     locked_by: string | null;
@@ -121,6 +136,7 @@ export interface CancellationRepository {
       amountCents: number;
       reason: string;
       idempotencyKey: string;
+      paymentIntentId?: string | null;
     }
   ): Promise<void>;
   recordRefundOutboxAttempt?(
@@ -185,6 +201,7 @@ export function createPostgresCancellationRepository(pool: Pool): CancellationRe
         total_cents: number;
         refund_status: string | null;
         refund_reference: string | null;
+        settled_payment_intent_id: string | null;
         guest_cancel_token_hash: string | null;
         guest_otp_hash: string | null;
         guest_otp_expires_at: string | null;
@@ -199,6 +216,7 @@ export function createPostgresCancellationRepository(pool: Pool): CancellationRe
            total_cents,
            refund_status,
            refund_reference,
+           settled_payment_intent_id,
            guest_cancel_token_hash,
            guest_otp_hash,
            guest_otp_expires_at
@@ -297,6 +315,29 @@ export function createPostgresCancellationRepository(pool: Pool): CancellationRe
       return (result.rowCount ?? 0) === 1;
     },
 
+    async findSettledPaymentIntent(client, orderId) {
+      const result = await client.query<{ settled_payment_intent_id: string | null }>(
+        `SELECT settled_payment_intent_id
+         FROM orders
+         WHERE order_id = $1::uuid
+         FOR UPDATE`,
+        [orderId]
+      );
+      if (result.rows[0]?.settled_payment_intent_id) {
+        return result.rows[0].settled_payment_intent_id;
+      }
+      const fallback = await client.query<{ payment_intent_id: string }>(
+        `SELECT payment_intent_id
+         FROM payment_intents
+         WHERE order_id = $1::uuid
+           AND status = 'PAID'
+         ORDER BY paid_at ASC NULLS LAST, created_at ASC
+         LIMIT 1`,
+        [orderId]
+      );
+      return fallback.rows[0]?.payment_intent_id ?? null;
+    },
+
     async markRefundPending(client, params) {
       const result = await client.query(
         `UPDATE orders
@@ -314,14 +355,30 @@ export function createPostgresCancellationRepository(pool: Pool): CancellationRe
     },
 
     async markRefundConfirmed(client, params) {
+      const duplicate = await client.query(
+        `UPDATE orders
+         SET payment_status = CASE WHEN status = 'Cancelado' THEN 'REFUND_PENDING' ELSE 'PAID' END,
+             updated_at = NOW()
+         WHERE order_id = $1::uuid
+           AND EXISTS (
+             SELECT 1
+             FROM refund_outbox
+             WHERE refund_outbox.order_id = orders.order_id
+               AND refund_outbox.payment_intent_id IS NOT NULL
+               AND refund_outbox.reason = 'LATE_PAYMENT_DUPLICATE'
+               AND ($2::uuid IS NULL OR refund_outbox.id = $2::uuid)
+           )`,
+        [params.orderId, params.outboxId ?? null]
+      );
+      if ((duplicate.rowCount ?? 0) === 1) return true;
+
       const result = await client.query(
         `UPDATE orders
          SET status = 'Cancelado',
              cancelled_at = COALESCE(cancelled_at, NOW()),
              cancelled_reason = COALESCE(cancelled_reason, 'MANUAL_REFUND_CONFIRMED'),
-             payment_status = 'REFUNDED',
-             refund_status = 'REFUNDED',
-             refund_reference = $2,
+             payment_status = 'REFUND_PENDING',
+             refund_status = 'PENDING',
              reservation_expires_at = NULL,
              pickup_deadline_at = NULL,
              updated_at = NOW()
@@ -332,14 +389,16 @@ export function createPostgresCancellationRepository(pool: Pool): CancellationRe
              'PendentePix', 'PendenteCartao', 'AguardandoPagamento',
              'PagamentoAprovado', 'EmSeparacao', 'PendenteRetirada', 'Cancelado'
            )`,
-        [params.orderId, params.refundReference]
+        [params.orderId]
       );
       return (result.rowCount ?? 0) === 1;
     },
 
-    async findRefundOutboxByOrderId(orderId: string) {
+    async findRefundOutboxByOrderId(orderId: string, paymentIntentId?: string | null) {
       const result = await pool.query<{
         id: string;
+        payment_intent_id: string | null;
+        reason: string;
         status: string;
         provider_reference: string | null;
         locked_by: string | null;
@@ -348,17 +407,28 @@ export function createPostgresCancellationRepository(pool: Pool): CancellationRe
         terminal_at: Date | string | null;
         confirmation_origin: string | null;
       }>(
-        `SELECT id, status, provider_reference, locked_by, locked_at, lease_until, terminal_at, confirmation_origin
+        `SELECT id, payment_intent_id, reason, status, provider_reference, locked_by, locked_at, lease_until, terminal_at, confirmation_origin
          FROM refund_outbox
-         WHERE order_id = $1::uuid`,
-        [orderId]
+         WHERE order_id = $1::uuid
+           AND ($2::uuid IS NULL OR payment_intent_id = $2::uuid)
+         ORDER BY
+           CASE WHEN status = 'REFUNDED' THEN 1 ELSE 0 END,
+           created_at ASC
+         LIMIT 1`,
+        [orderId, paymentIntentId ?? null]
       );
       return result.rows[0] ?? null;
     },
 
-    async lockRefundOutboxForOrder(client: PoolClient, orderId: string) {
+    async lockRefundOutboxForOrder(
+      client: PoolClient,
+      orderId: string,
+      paymentIntentId?: string | null
+    ) {
       const result = await client.query<{
         id: string;
+        payment_intent_id: string | null;
+        reason: string;
         status: string;
         provider_reference: string | null;
         locked_by: string | null;
@@ -367,11 +437,16 @@ export function createPostgresCancellationRepository(pool: Pool): CancellationRe
         terminal_at: Date | string | null;
         confirmation_origin: string | null;
       }>(
-        `SELECT id, status, provider_reference, locked_by, locked_at, lease_until, terminal_at, confirmation_origin
+        `SELECT id, payment_intent_id, reason, status, provider_reference, locked_by, locked_at, lease_until, terminal_at, confirmation_origin
          FROM refund_outbox
          WHERE order_id = $1::uuid
+           AND ($2::uuid IS NULL OR payment_intent_id = $2::uuid)
+         ORDER BY
+           CASE WHEN status = 'REFUNDED' THEN 1 ELSE 0 END,
+           created_at ASC
+         LIMIT 1
          FOR UPDATE`,
-        [orderId]
+        [orderId, paymentIntentId ?? null]
       );
       return result.rows[0] ?? null;
     },
@@ -385,6 +460,8 @@ export function createPostgresCancellationRepository(pool: Pool): CancellationRe
              confirmation_origin = 'MANUAL',
              confirmed_by = $3,
              manual_justification = $4,
+             manual_evidence_reference = $5,
+             manual_duplicate_confirmed = $6,
              processed_at = NOW(),
              terminal_at = NOW(),
              terminal_reason = NULL,
@@ -394,7 +471,11 @@ export function createPostgresCancellationRepository(pool: Pool): CancellationRe
              lease_until = NULL,
              lease_token = NULL,
              updated_at = NOW()
-         WHERE order_id = $1::uuid
+         WHERE id = COALESCE($7::uuid,
+           (SELECT id FROM refund_outbox
+            WHERE order_id = $1::uuid
+            ORDER BY created_at ASC
+            LIMIT 1))
            AND status IN ('PENDING', 'IN_PROGRESS', 'FAILED', 'REJECTED', 'EXHAUSTED', 'MANUAL_REVIEW')
            AND status <> 'REFUNDED'
            AND (
@@ -402,7 +483,15 @@ export function createPostgresCancellationRepository(pool: Pool): CancellationRe
              OR lease_until IS NULL
              OR lease_until <= NOW()
            )`,
-        [params.orderId, params.refundReference, params.confirmedBy, params.justification ?? null]
+        [
+          params.orderId,
+          params.refundReference,
+          params.confirmedBy,
+          params.justification ?? null,
+          params.evidenceReference ?? null,
+          params.duplicateConfirmed ?? false,
+          params.outboxId ?? null,
+        ]
       );
       return (result.rowCount ?? 0) === 1;
     },
@@ -491,16 +580,36 @@ export function createPostgresCancellationRepository(pool: Pool): CancellationRe
     },
 
     async enqueueRefundOutbox(client, params) {
+      if (!params.paymentIntentId) {
+        await client.query(
+          `INSERT INTO refund_outbox (
+             order_id, amount_cents, reason, status, idempotency_key
+           )
+           VALUES ($1::uuid, $2, $3, 'PENDING', $4)
+           ON CONFLICT (order_id) WHERE payment_intent_id IS NULL DO UPDATE
+           SET amount_cents = EXCLUDED.amount_cents,
+               reason = EXCLUDED.reason,
+               updated_at = NOW()`,
+          [params.orderId, params.amountCents, params.reason, params.idempotencyKey]
+        );
+        return;
+      }
       await client.query(
         `INSERT INTO refund_outbox (
-           order_id, amount_cents, reason, status, idempotency_key
+           order_id, amount_cents, reason, status, idempotency_key, payment_intent_id
          )
-         VALUES ($1::uuid, $2, $3, 'PENDING', $4)
-         ON CONFLICT (order_id) DO UPDATE
+         VALUES ($1::uuid, $2, $3, 'PENDING', $4, $5::uuid)
+         ON CONFLICT (payment_intent_id) WHERE payment_intent_id IS NOT NULL DO UPDATE
          SET amount_cents = EXCLUDED.amount_cents,
              reason = EXCLUDED.reason,
              updated_at = NOW()`,
-        [params.orderId, params.amountCents, params.reason, params.idempotencyKey]
+        [
+          params.orderId,
+          params.amountCents,
+          params.reason,
+          params.idempotencyKey,
+          params.paymentIntentId ?? null,
+        ]
       );
     },
 

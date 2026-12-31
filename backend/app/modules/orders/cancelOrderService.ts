@@ -3,6 +3,7 @@ import type {
   CancellationAuditEntry,
   CancellationRepository,
 } from './cancellationRepository.js';
+import { consolidateRefundStatus } from './refundStatusConsolidation.js';
 
 const CANCELLABLE_ORDER_STATES = new Set([
   'PendentePix',
@@ -19,10 +20,12 @@ export interface RefundGateway {
     amountCents: number;
     reason: string;
     requestId: string;
+    paymentIntentId?: string | null;
   }): Promise<{ status: 'REFUNDED' | 'PENDING' | 'REJECTED' | 'UNKNOWN'; reference: string | null }>;
   getRefundStatus?(params: {
     orderId: string;
     reference?: string | null;
+    paymentIntentId: string | null;
   }): Promise<{ status: 'REFUNDED' | 'PENDING' | 'REJECTED' | 'UNKNOWN'; reference: string | null }>;
 }
 
@@ -76,13 +79,16 @@ export interface ConfirmManualRefundInput {
   actorId: string;
   refundReference: string;
   justification?: string;
+  evidenceReference?: string;
+  duplicateConfirmed?: boolean;
   forceRecovery?: boolean;
+  paymentIntentId?: string;
 }
 
 export interface ConfirmManualRefundOutput {
   order_id: string;
-  status: 'Cancelado';
-  refund_status: 'REFUNDED';
+  status: string;
+  refund_status: 'PENDING' | 'REFUNDED';
   refund_reference: string;
   inventory_restored: boolean;
   confirmation_origin: 'MANUAL';
@@ -244,6 +250,9 @@ export async function cancelOrderService(
     if (requiresRefund) {
       // Persistir o estado pendente e o outbox antes de qualquer chamada externa.
       // A chamada ao gateway acontece somente após o COMMIT da transação local.
+      const settledPaymentIntentId = repo.findSettledPaymentIntent
+        ? await repo.findSettledPaymentIntent(client, order.order_id)
+        : null;
       if (repo.markRefundPending) {
         const recorded = await repo.markRefundPending(client, {
           orderId: order.order_id,
@@ -257,7 +266,10 @@ export async function cancelOrderService(
             orderId: order.order_id,
             amountCents: order.total_cents,
             reason,
-            idempotencyKey: `refund-${order.order_id}`,
+            idempotencyKey: settledPaymentIntentId
+              ? `refund-${settledPaymentIntentId}`
+              : `refund-${order.order_id}`,
+            paymentIntentId: settledPaymentIntentId,
           });
         }
         await repo.appendAuditLog(client, {
@@ -286,6 +298,7 @@ export async function cancelOrderService(
           amountCents: order.total_cents,
           reason,
           requestId: input.requestId,
+          paymentIntentId: settledPaymentIntentId,
         });
       } catch (err) {
         if (!(err instanceof RefundGatewayUnavailableError)) throw err;
@@ -425,40 +438,69 @@ export async function confirmManualRefund(
     );
   }
 
-  if (!gateway?.getRefundStatus) {
-    throw new CancellationError(
-      503,
-      'REFUND_PROVIDER_VERIFICATION_UNAVAILABLE',
-      'Não é possível confirmar estorno financeiro sem consulta verificável ao provedor.'
-    );
-  }
-
   const outboxPre = repo.findRefundOutboxByOrderId
-    ? await repo.findRefundOutboxByOrderId(input.orderId)
+    ? await repo.findRefundOutboxByOrderId(input.orderId, input.paymentIntentId)
     : null;
+
+  await repo.withTransaction(async (client) => {
+    const order = await repo.lockOrderForCancellation(client, input.orderId);
+    if (!order) {
+      throw new CancellationError(404, 'ORDER_NOT_FOUND', 'Pedido não encontrado.');
+    }
+    if (
+      (order.status === 'Cancelado' && order.payment_status === 'REFUNDED') ||
+      order.refund_status === 'REFUNDED' ||
+      outboxPre?.status === 'REFUNDED'
+    ) {
+      throw new CancellationError(
+        409,
+        'REFUND_ALREADY_CONFIRMED',
+        'Estorno já confirmado anteriormente; não é permitido confirmar novamente.'
+      );
+    }
+    const outbox = repo.lockRefundOutboxForOrder
+      ? await repo.lockRefundOutboxForOrder(client, input.orderId, input.paymentIntentId)
+      : null;
+    if (outbox?.status === 'IN_PROGRESS') {
+      const nowMs = Date.now();
+      const hasActiveLease = outbox.lease_until
+        ? new Date(outbox.lease_until).getTime() > nowMs
+        : outbox.locked_at
+          ? nowMs - new Date(outbox.locked_at).getTime() < 5 * 60 * 1000
+          : false;
+      if (hasActiveLease) {
+        throw new CancellationError(
+          409,
+          'REFUND_WORKER_LEASE_ACTIVE',
+          'Estorno está em processamento automático por um worker com lease ativo.'
+        );
+      }
+    }
+  });
 
   // Consulta o provedor fora da transação PostgreSQL; falha de comunicação não permite confirmar REFUNDED.
   let reconciled: Awaited<ReturnType<NonNullable<RefundGateway['getRefundStatus']>>>;
-  try {
-    reconciled = await gateway.getRefundStatus({
-      orderId: input.orderId,
-      reference: outboxPre?.provider_reference ?? requestedReference,
-    });
-  } catch (error) {
-    logger.warn({
-      request_id: input.requestId,
-      actor_id: input.actorId,
-      actor_role: 'admin',
-      order_id: input.orderId,
-      event_type: 'REFUND_MANUAL_CHECK_FAILED',
-      message: error instanceof Error ? error.name : 'PROVIDER_UNAVAILABLE',
-      timestamp: new Date().toISOString(),
-    });
-    throw new CancellationError(
-      503,
-      'REFUND_PROVIDER_UNAVAILABLE',
-      'Falha de comunicação ou timeout ao consultar o provedor de estorno.'
-    );
+  if (!gateway?.getRefundStatus) {
+    reconciled = { status: 'UNKNOWN', reference: null };
+  } else {
+    try {
+      reconciled = await gateway.getRefundStatus({
+        orderId: input.orderId,
+        reference: outboxPre?.provider_reference ?? requestedReference,
+        paymentIntentId: input.paymentIntentId ?? outboxPre?.payment_intent_id ?? null,
+      });
+    } catch (error) {
+      logger.warn({
+        request_id: input.requestId,
+        actor_id: input.actorId,
+        actor_role: 'admin',
+        order_id: input.orderId,
+        event_type: 'REFUND_MANUAL_CHECK_FAILED',
+        message: error instanceof Error ? error.name : 'PROVIDER_UNAVAILABLE',
+        timestamp: new Date().toISOString(),
+      });
+      reconciled = { status: 'UNKNOWN', reference: null };
+    }
   }
 
   if (reconciled.status === 'PENDING') {
@@ -468,7 +510,7 @@ export async function confirmManualRefund(
         throw new CancellationError(404, 'ORDER_NOT_FOUND', 'Pedido não encontrado.');
       }
       const outbox = repo.lockRefundOutboxForOrder
-        ? await repo.lockRefundOutboxForOrder(client, input.orderId)
+        ? await repo.lockRefundOutboxForOrder(client, input.orderId, input.paymentIntentId)
         : null;
       if (outbox && repo.recordRefundOutboxProviderCheck) {
         await repo.recordRefundOutboxProviderCheck(client, {
@@ -487,28 +529,7 @@ export async function confirmManualRefund(
   }
 
   if (reconciled.status === 'UNKNOWN') {
-    await repo.withTransaction(async (client) => {
-      const order = await repo.lockOrderForCancellation(client, input.orderId);
-      if (!order) {
-        throw new CancellationError(404, 'ORDER_NOT_FOUND', 'Pedido não encontrado.');
-      }
-      const outbox = repo.lockRefundOutboxForOrder
-        ? await repo.lockRefundOutboxForOrder(client, input.orderId)
-        : null;
-      if (outbox && repo.recordRefundOutboxProviderCheck) {
-        await repo.recordRefundOutboxProviderCheck(client, {
-          orderId: order.order_id,
-          providerReference: reconciled.reference ?? outbox.provider_reference,
-          providerResult: 'UNKNOWN',
-          errorMessage: 'REFUND_RESULT_UNKNOWN',
-        });
-      }
-    });
-    throw new CancellationError(
-      409,
-      'REFUND_RESULT_UNKNOWN',
-      'Provedor retornou estado desconhecido; mantenha para reconciliação ou registre intervenção administrativa.'
-    );
+    // A baixa manual é permitida abaixo somente após evidência e declaração explícita.
   }
 
   if (reconciled.status === 'REJECTED') {
@@ -518,7 +539,7 @@ export async function confirmManualRefund(
         throw new CancellationError(404, 'ORDER_NOT_FOUND', 'Pedido não encontrado.');
       }
       const outbox = repo.lockRefundOutboxForOrder
-        ? await repo.lockRefundOutboxForOrder(client, input.orderId)
+        ? await repo.lockRefundOutboxForOrder(client, input.orderId, input.paymentIntentId)
         : null;
       if (outbox && repo.recordRefundOutboxProviderCheck) {
         await repo.recordRefundOutboxProviderCheck(client, {
@@ -529,6 +550,7 @@ export async function confirmManualRefund(
           errorMessage: 'REFUND_REJECTED_BY_PROVIDER',
         });
       }
+      await consolidateRefundStatus(client, order.order_id);
     });
     throw new CancellationError(
       409,
@@ -537,7 +559,28 @@ export async function confirmManualRefund(
     );
   }
 
-  const verifiedReference = reconciled.reference?.trim() || outboxPre?.provider_reference?.trim() || '';
+  const manualAmbiguous = reconciled.status === 'UNKNOWN';
+  const evidenceReference = input.evidenceReference?.trim();
+  if (manualAmbiguous) {
+    if (!evidenceReference || evidenceReference.length < 3) {
+      throw new CancellationError(
+        400,
+        'REFUND_MANUAL_EVIDENCE_REQUIRED',
+        'Baixa manual exige evidência da conferência do estorno.'
+      );
+    }
+    if (input.duplicateConfirmed !== true) {
+      throw new CancellationError(
+        400,
+        'REFUND_DUPLICATE_CONFIRMATION_REQUIRED',
+        'Baixa manual exige declaração explícita de que o estorno não está duplicado.'
+      );
+    }
+  }
+
+  const verifiedReference = reconciled.status === 'REFUNDED'
+    ? (reconciled.reference?.trim() || outboxPre?.provider_reference?.trim() || '')
+    : (reconciled.reference?.trim() || outboxPre?.provider_reference?.trim() || requestedReference);
   if (!verifiedReference) {
     throw new CancellationError(
       409,
@@ -554,7 +597,7 @@ export async function confirmManualRefund(
     }
 
     const outbox = repo.lockRefundOutboxForOrder
-      ? await repo.lockRefundOutboxForOrder(client, input.orderId)
+      ? await repo.lockRefundOutboxForOrder(client, input.orderId, input.paymentIntentId)
       : null;
 
     if (
@@ -585,7 +628,13 @@ export async function confirmManualRefund(
       }
     }
 
-    if (order.payment_status !== 'REFUND_PENDING' || order.refund_status !== 'PENDING') {
+    if (
+      order.refund_status !== 'PENDING' ||
+      !(
+        order.payment_status === 'REFUND_PENDING' ||
+        (order.payment_status === 'PAID' && outbox?.payment_intent_id != null)
+      )
+    ) {
       throw new CancellationError(
         409,
         'REFUND_NOT_PENDING',
@@ -596,6 +645,7 @@ export async function confirmManualRefund(
     const updated = await repo.markRefundConfirmed(client, {
       orderId: order.order_id,
       refundReference: verifiedReference,
+      ...(outbox?.id ? { outboxId: outbox.id } : {}),
     });
     if (!updated) {
       throw new CancellationError(409, 'ORDER_STATE_CONFLICT', 'Conflito ao confirmar o estorno.');
@@ -609,14 +659,20 @@ export async function confirmManualRefund(
         confirmedBy: input.actorId,
         requestId: input.requestId,
         justification,
+        evidenceReference,
+        duplicateConfirmed: input.duplicateConfirmed,
         recoveryLeaseToken,
+        ...(outbox?.id ? { outboxId: outbox.id } : {}),
       });
       if (!outboxClosed) {
         throw new CancellationError(409, 'ORDER_STATE_CONFLICT', 'Outbox já processado ou com lease ativo.');
       }
     }
+    await consolidateRefundStatus(client, order.order_id);
 
     const inventoryRestored =
+      outbox?.reason !== 'LATE_PAYMENT_DUPLICATE' &&
+      order.status !== 'Entregue' &&
       order.status !== 'Cancelado' &&
       (order.reservation_expires_at != null ||
         ['PagamentoAprovado', 'EmSeparacao', 'PendenteRetirada'].includes(order.status));
@@ -641,14 +697,18 @@ export async function confirmManualRefund(
         outbox_status: outbox?.status ?? null,
       },
       after_state: {
-        status: 'Cancelado',
-        payment_status: 'REFUNDED',
+        status: outbox?.reason === 'LATE_PAYMENT_DUPLICATE' ? order.status : (order.status === 'Entregue' ? 'Entregue' : 'Cancelado'),
+        payment_status: outbox?.reason === 'LATE_PAYMENT_DUPLICATE'
+          ? 'PAID'
+          : (order.status === 'Entregue' ? 'PAID' : 'REFUNDED'),
         refund_reference: verifiedReference,
         confirmation_origin: 'MANUAL',
         confirmed_by: input.actorId,
         confirmed_at: confirmedAt,
         justification,
-        provider_verified: true,
+        evidence_reference: evidenceReference ?? null,
+        duplicate_confirmed: input.duplicateConfirmed ?? false,
+        provider_verified: !manualAmbiguous,
         force_recovery: Boolean(input.forceRecovery),
       },
     });
@@ -662,19 +722,23 @@ export async function confirmManualRefund(
       before_state: order.status,
       after_state: 'Cancelado',
       confirmation_origin: 'MANUAL',
-      provider_verified: true,
+      provider_verified: !manualAmbiguous,
       inventory_restored: inventoryRestored,
       timestamp: confirmedAt,
     });
 
     return {
       order_id: order.order_id,
-      status: 'Cancelado',
-      refund_status: 'REFUNDED',
+      status: outbox?.reason === 'LATE_PAYMENT_DUPLICATE' ? order.status : 'Cancelado',
+      refund_status: outbox?.reason === 'LATE_PAYMENT_DUPLICATE'
+        ? (await repo.findRefundOutboxByOrderId?.(order.order_id))?.status === 'REFUNDED'
+          ? 'REFUNDED'
+          : 'PENDING'
+        : 'REFUNDED',
       refund_reference: verifiedReference,
       inventory_restored: inventoryRestored,
       confirmation_origin: 'MANUAL',
-      provider_verified: true,
+      provider_verified: !manualAmbiguous,
     };
   });
 }
@@ -749,6 +813,7 @@ export async function recordManualRefundIntervention(
       }
       nextOutboxStatus = input.decision === 'MARK_MANUAL_REVIEW' ? 'MANUAL_REVIEW' : 'FAILED';
     }
+    await consolidateRefundStatus(client, order.order_id);
 
     const recordedAt = new Date().toISOString();
     await repo.appendAuditLog(client, {
